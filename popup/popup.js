@@ -45,9 +45,12 @@ async function scanDuplicates() {
   } catch (error) {
     statusEl.textContent = '扫描失败：' + error.message;
     console.error(error);
+    scanBtn.disabled = false;
+    return false;
   }
 
   scanBtn.disabled = false;
+  return true;
 }
 
 async function getBookmarkStats() {
@@ -270,7 +273,6 @@ function updateSelectAllCheckbox() {
 
 async function cleanDuplicates() {
   const statusEl = document.getElementById('status');
-  const resultEl = document.getElementById('resultList');
   const cleanBtn = document.getElementById('cleanBtn');
 
   if (selectedBookmarks.size === 0) {
@@ -278,7 +280,7 @@ async function cleanDuplicates() {
   }
 
   const confirmed = await showConfirmDialog(
-    `确定要删除选中的 <strong>${selectedBookmarks.size}</strong> 个重复书签吗？<br><br>同时将删除所有空文件夹。`
+    `确定要删除选中的 <strong>${selectedBookmarks.size}</strong> 个重复书签吗？<br><br>只会删除因本次操作变空的上级文件夹。`
   );
   if (!confirmed) {
     return;
@@ -288,12 +290,13 @@ async function cleanDuplicates() {
   cleanBtn.disabled = true;
 
   try {
+    const selectedIds = [...selectedBookmarks];
+    // 删除前记录所选书签的上级文件夹，清理时只检查这些文件夹。
+    const ancestorFolders = await getAncestorFolders(selectedIds);
     let deletedCount = 0;
-    let deletedFolderCount = 0;
-
-    // 删除选中的书签
     const failedIds = [];
-    for (const id of selectedBookmarks) {
+
+    for (const id of selectedIds) {
       try {
         await removeBookmark(id);
         deletedCount++;
@@ -303,27 +306,27 @@ async function cleanDuplicates() {
       }
     }
 
-    // 删除空文件夹
-    const deletedFolders = await removeEmptyFolders();
-    deletedFolderCount = deletedFolders.length;
-
+    const folderResult = await removeNewlyEmptyFolders(ancestorFolders);
+    const failedCount = failedIds.length + folderResult.failedIds.length;
     let message = `清理完成：已删除 ${deletedCount} 个重复书签`;
-    if (deletedFolderCount > 0) {
-      message += `，${deletedFolderCount} 个空文件夹`;
+    if (folderResult.deletedCount > 0) {
+      message += `，${folderResult.deletedCount} 个因此变空的文件夹`;
     }
-    if (failedIds.length > 0) {
-      message += `（${failedIds.length} 个删除失败）`;
+
+    if (failedCount > 0) {
+      message += `；${failedIds.length} 个书签、${folderResult.failedIds.length} 个文件夹删除失败，已重新扫描，请检查并重试`;
     }
-    statusEl.textContent = message;
-    resultEl.innerHTML = '<div class="no-duplicates">重复书签已清理</div>';
-    document.getElementById('selectSection').style.display = 'none';
-    selectedBookmarks.clear();
-    duplicateBookmarks = [];
-    
-    await getBookmarkStats().then(displayStats);
+
+    // 重新读取真实书签状态，避免部分失败时显示成全部清理成功。
+    const scanSucceeded = await scanDuplicates();
+    statusEl.textContent = scanSucceeded
+      ? message
+      : `${message}；但刷新扫描失败，请重新扫描确认当前状态`;
   } catch (error) {
     statusEl.textContent = '清理失败：' + error.message;
     console.error(error);
+  } finally {
+    cleanBtn.disabled = selectedBookmarks.size === 0;
   }
 }
 
@@ -339,57 +342,77 @@ function removeBookmark(id) {
   });
 }
 
-async function removeEmptyFolders() {
-  const deletedFolders = [];
-  let hasEmptyFolders = true;
-
-  // 循环检查直到没有空文件夹为止（处理嵌套空文件夹）
-  while (hasEmptyFolders) {
-    hasEmptyFolders = false;
-    const emptyFolderIds = await findEmptyFolders();
-
-    if (emptyFolderIds.length > 0) {
-      hasEmptyFolders = true;
-      for (const folderId of emptyFolderIds) {
-        await removeFolder(folderId);
-        deletedFolders.push(folderId);
-      }
-    }
-  }
-
-  return deletedFolders;
-}
-
-async function findEmptyFolders() {
+function getAncestorFolders(bookmarkIds) {
   return new Promise((resolve, reject) => {
     chrome.bookmarks.getTree((bookmarkTree) => {
       if (chrome.runtime.lastError) {
         reject(chrome.runtime.lastError);
-      } else {
-        const emptyFolders = [];
-        const bookmarkBarId = '1'; // 书签栏
-        const otherBookmarksId = '2'; // 其他书签
+        return;
+      }
 
-        function traverse(nodes) {
-          for (const node of nodes) {
-            if (!node.url && node.children) {
-              // 不删除根节点（书签栏和其他书签）
-              if (node.id !== bookmarkBarId && node.id !== otherBookmarksId) {
-                // 检查是否为空文件夹
-                if (node.children.length === 0) {
-                  emptyFolders.push(node.id);
-                } else {
-                  traverse(node.children);
-                }
-              } else {
-                traverse(node.children);
-              }
-            }
+      const parentById = new Map();
+      const depthById = new Map();
+      const folderIds = new Set();
+
+      function traverse(nodes, parentId = null, depth = 0) {
+        for (const node of nodes) {
+          parentById.set(node.id, parentId);
+          depthById.set(node.id, depth);
+          if (!node.url) {
+            folderIds.add(node.id);
+          }
+          if (node.children) {
+            traverse(node.children, node.id, depth + 1);
           }
         }
+      }
 
-        traverse(bookmarkTree);
-        resolve(emptyFolders);
+      traverse(bookmarkTree);
+      const ancestors = new Set();
+      for (const bookmarkId of bookmarkIds) {
+        let parentId = parentById.get(String(bookmarkId));
+        while (parentId !== null && parentId !== undefined) {
+          // Chrome 根文件夹位于树的第一层，不删除根文件夹本身。
+          if (folderIds.has(parentId) && depthById.get(parentId) > 1) {
+            ancestors.add(parentId);
+          }
+          parentId = parentById.get(parentId);
+        }
+      }
+
+      resolve([...ancestors].sort((a, b) => depthById.get(b) - depthById.get(a)));
+    });
+  });
+}
+
+async function removeNewlyEmptyFolders(folderIds) {
+  let deletedCount = 0;
+  const failedIds = [];
+
+  // 从最深层向上检查，父文件夹只会在其子文件夹删除后变空。
+  for (const folderId of folderIds) {
+    try {
+      const children = await getFolderChildren(folderId);
+      if (children.length === 0) {
+        await removeFolder(folderId);
+        deletedCount++;
+      }
+    } catch (error) {
+      console.warn(`删除空文件夹 ${folderId} 失败:`, error.message);
+      failedIds.push(folderId);
+    }
+  }
+
+  return { deletedCount, failedIds };
+}
+
+function getFolderChildren(id) {
+  return new Promise((resolve, reject) => {
+    chrome.bookmarks.getChildren(id, (children) => {
+      if (chrome.runtime.lastError) {
+        reject(chrome.runtime.lastError);
+      } else {
+        resolve(children);
       }
     });
   });
